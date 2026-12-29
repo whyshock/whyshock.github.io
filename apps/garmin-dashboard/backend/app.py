@@ -12,16 +12,20 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 from garminconnect import Garmin
 
+from strava import create_blueprint
+
 app = Flask(__name__)
 
 # Allow requests from your frontend (GitHub Pages + localhost)
-CORS(app, origins=[
+ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:4173",
     "https://kuppast.github.io",
     "https://www.whyshock.com",
     "https://whyshock.com",
-])
+]
+CORS(app, origins=ALLOWED_ORIGINS)
+app.register_blueprint(create_blueprint(ALLOWED_ORIGINS))
 
 
 def client_today(body):
@@ -84,7 +88,7 @@ def index():
     return jsonify({
         "service": "Garmin Fitness Dashboard API",
         "status": "ok",
-        "endpoints": ["/api/sync"],
+        "endpoints": ["/api/sync", "/api/strava/authorize", "/api/strava/sync"],
     })
 
 

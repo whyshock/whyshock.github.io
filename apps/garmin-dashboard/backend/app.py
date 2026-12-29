@@ -7,7 +7,7 @@ Deployed on Render.com (free tier).
 """
 
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from garminconnect import Garmin
@@ -22,6 +22,61 @@ CORS(app, origins=[
     "https://www.whyshock.com",
     "https://whyshock.com",
 ])
+
+
+def client_today(body):
+    """The caller's local date. The server runs in UTC, so date.today() is a day behind for users east of UTC
+    after their local midnight (for India, until 05:30). Accept the browser's date if it is within a day of UTC."""
+    server = datetime.now(timezone.utc).date()
+    raw = body.get("today")
+    try:
+        d = date.fromisoformat(str(raw)[:10]) if raw else None
+    except ValueError:
+        d = None
+    if d and abs((d - server).days) <= 1:
+        return d
+    return server
+
+
+def iso_utc(ms):
+    """Garmin epoch milliseconds -> ISO 8601 with an explicit UTC offset, so the browser converts to local time."""
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
+
+
+def gmt_string_to_iso(value):
+    """Garmin '...TimestampGMT' strings carry no zone marker; mark them as UTC."""
+    if isinstance(value, (int, float)):
+        return iso_utc(value)
+    text = str(value).strip().replace(" ", "T")
+    if text.endswith("Z") or "+" in text[10:] or text[10:].count("-") > 0:
+        return text
+    return text + "Z"
+
+
+def body_battery_series(bb_data):
+    """Readings from get_body_battery(): each day has bodyBatteryValuesArray rows of [timestamp_ms, ..., level].
+    The level column is found through the descriptor list when Garmin sends one."""
+    out = []
+    if not isinstance(bb_data, list):
+        return out
+    for day in bb_data:
+        if not isinstance(day, dict):
+            continue
+        rows = day.get("bodyBatteryValuesArray") or []
+        level_idx = None
+        for desc in day.get("bodyBatteryValueDescriptorDTOList") or day.get("bodyBatteryValueDescriptorsDTOList") or []:
+            key = str(desc.get("bodyBatteryValueDescriptorKey", ""))
+            if "level" in key.lower():
+                level_idx = desc.get("bodyBatteryValueDescriptorIndex")
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 2 or not row[0]:
+                continue
+            idx = level_idx if isinstance(level_idx, int) and level_idx < len(row) else (2 if len(row) >= 3 else 1)
+            val = row[idx]
+            if isinstance(val, (int, float)) and val >= 0:
+                out.append({"time": iso_utc(row[0]), "value": val})
+    out.sort(key=lambda r: r["time"])
+    return out
 
 
 @app.route("/")
@@ -44,7 +99,7 @@ def sync():
     Accepts Garmin credentials, fetches data, returns JSON.
     Credentials are NOT stored — used only for this request.
 
-    Request body: { "email": "...", "password": "...", "days": 14 }
+    Request body: { "email": "...", "password": "...", "days": 14, "today": "YYYY-MM-DD" (caller's local date) }
     """
     body = request.get_json()
     if not body:
@@ -64,7 +119,7 @@ def sync():
 
         # Fetch daily summaries
         daily_summaries = []
-        today = date.today()
+        today = client_today(body)
 
         for i in range(days):
             d = today - timedelta(days=i)
@@ -121,9 +176,7 @@ def sync():
                         # entry[0] is timestamp in ms, entry[1] is HR value
                         ts = entry[0]
                         if ts:
-                            from datetime import datetime as dt
-                            time_str = dt.fromtimestamp(ts / 1000).isoformat()
-                            hr_timeline.append({"time": time_str, "value": entry[1]})
+                            hr_timeline.append({"time": iso_utc(ts), "value": entry[1]})
 
             # Stress timeline
             stress_data = client.get_stress_data(latest_date)
@@ -133,25 +186,19 @@ def sync():
                     if entry and len(entry) >= 2 and entry[1] and entry[1] > 0:
                         ts = entry[0]
                         if ts:
-                            from datetime import datetime as dt
-                            time_str = dt.fromtimestamp(ts / 1000).isoformat()
-                            stress_timeline.append({"time": time_str, "value": entry[1]})
+                            stress_timeline.append({"time": iso_utc(ts), "value": entry[1]})
 
             # Body battery timeline
             bb_data = client.get_body_battery(latest_date)
-            bb_timeline = []
-            if bb_data and isinstance(bb_data, list):
+            bb_timeline = body_battery_series(bb_data)
+            if not bb_timeline and isinstance(bb_data, list):
+                # Older payloads without a values array: one point per day at its GMT start.
                 for entry in bb_data:
                     if isinstance(entry, dict):
-                        ts = entry.get("startTimestampGMT") or entry.get("startTimestampLocal")
-                        val = entry.get("charged") or entry.get("bodyBatteryLevel")
-                        if ts and val:
-                            from datetime import datetime as dt
-                            if isinstance(ts, (int, float)):
-                                time_str = dt.fromtimestamp(ts / 1000).isoformat()
-                            else:
-                                time_str = str(ts)
-                            bb_timeline.append({"time": time_str, "value": val})
+                        ts = entry.get("startTimestampGMT")
+                        val = entry.get("bodyBatteryLevel")
+                        if ts and isinstance(val, (int, float)):
+                            bb_timeline.append({"time": gmt_string_to_iso(ts), "value": val})
 
             if hr_timeline or stress_timeline or bb_timeline:
                 daily_details[latest_date] = {
@@ -174,6 +221,7 @@ def sync():
                     "activityType": activity_type,
                     "activityName": act.get("activityName", ""),
                     "startTime": act.get("startTimeLocal", "") or act.get("startTimeGMT", ""),
+                    "startTimeGMT": act.get("startTimeGMT"),
                     "duration": act.get("duration", 0) or 0,
                     "distance": act.get("distance"),
                     "calories": act.get("calories"),
@@ -351,5 +399,6 @@ def map_type(key: str) -> str:
 
 
 if __name__ == "__main__":
+    # Local runs only. Render starts the app with gunicorn (see render.yaml), not this block.
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=port)

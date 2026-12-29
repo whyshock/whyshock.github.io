@@ -398,4 +398,5 @@ if __name__ == "__main__":
         print(f"⚠️  Connection failed: {e}")
         print("   Check your .env credentials and try again.")
 
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # Loopback by default: debug mode serves an interactive console that must never be reachable from the network.
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=5000, debug=True)

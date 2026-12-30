@@ -237,6 +237,69 @@ def create_blueprint(allowed_origins):
         ]
         return jsonify({"refresh_token": tok.get("refresh_token", token), "splits": splits})
 
+    @bp.route("/api/strava/activity/<int:activity_id>/detail", methods=["POST"])
+    def detail(activity_id):
+        """Laps, per-km splits, time series and extra metrics for one activity (3 Strava calls)."""
+        _, token = body_token()
+        if not token:
+            return jsonify({"error": "bad_request", "message": "Missing Strava token."}), 400
+        if not configured():
+            return jsonify({"error": "strava_not_configured", "message": "Strava is not set up on the server."}), 503
+        try:
+            tok = refresh(token)
+            access = tok["access_token"]
+            act = api_get(f"/activities/{activity_id}", access)
+            raw_laps = api_get(f"/activities/{activity_id}/laps", access)
+            streams = api_get(
+                f"/activities/{activity_id}/streams",
+                access,
+                {"keys": "time,distance,heartrate,altitude,cadence,velocity_smooth", "key_by_type": "true", "resolution": "medium"},
+            )
+        except (PermissionError, OverflowError, requests.RequestException) as e:
+            return fail(e)
+        laps_out = [
+            {
+                "index": i + 1,
+                "distance": lap.get("distance") or 0,
+                "duration": lap.get("moving_time") or lap.get("elapsed_time") or 0,
+                "avgHR": lap.get("average_heartrate"),
+                "maxHR": lap.get("max_heartrate"),
+                "avgSpeed": lap.get("average_speed"),
+                "elevationGain": lap.get("total_elevation_gain"),
+            }
+            for i, lap in enumerate(raw_laps if isinstance(raw_laps, list) else [])
+        ]
+        km = [
+            {
+                "index": s.get("split") or i + 1,
+                "distance": s.get("distance") or 0,
+                "duration": s.get("moving_time") or s.get("elapsed_time") or 0,
+                "elev": s.get("elevation_difference"),
+                "avgHR": s.get("average_heartrate"),
+            }
+            for i, s in enumerate(act.get("splits_metric") or [])
+        ]
+        return jsonify({
+            "refresh_token": tok.get("refresh_token", token),
+            "splits": laps_out,
+            "kmSplits": km,
+            "streams": strava_streams(streams, act.get("sport_type") or act.get("type") or ""),
+            "metrics": {
+                "calories": act.get("calories"),
+                "movingDuration": act.get("moving_time"),
+                "elapsedDuration": act.get("elapsed_time"),
+                "maxSpeed": act.get("max_speed"),
+                "avgSpeed": act.get("average_speed"),
+                "avgCadence": foot_cadence(act.get("average_cadence"), act.get("sport_type") or act.get("type") or ""),
+                "avgPower": act.get("average_watts"),
+                "elevationGain": act.get("total_elevation_gain"),
+                "maxElevation": act.get("elev_high"),
+                "minElevation": act.get("elev_low"),
+                "avgTempC": act.get("average_temp"),
+            },
+            "device": act.get("device_name"),
+        })
+
     @bp.route("/api/strava/disconnect", methods=["POST"])
     def disconnect():
         _, token = body_token()
@@ -251,6 +314,36 @@ def create_blueprint(allowed_origins):
         return jsonify({"success": True, "revoked": revoked})
 
     return bp
+
+
+FOOT = {"Run", "TrailRun", "VirtualRun", "Walk", "Hike"}
+
+
+def foot_cadence(value, sport_type):
+    """Strava reports running and walking cadence per leg; double it to steps per minute."""
+    if not isinstance(value, (int, float)):
+        return None
+    return value * 2 if sport_type in FOOT else value
+
+
+def strava_streams(raw, sport_type):
+    """Strava streams keyed by type -> rows of {t, d, hr, v, el, cad}, at most 400 rows."""
+    if not isinstance(raw, dict):
+        return None
+    data = {k: (v.get("data") if isinstance(v, dict) else None) for k, v in raw.items()}
+    t = data.get("time") or []
+    rows = []
+    for i, ti in enumerate(t):
+        def at(key):
+            arr = data.get(key)
+            return arr[i] if isinstance(arr, list) and i < len(arr) and isinstance(arr[i], (int, float)) else None
+        rows.append({"t": ti, "d": at("distance"), "hr": at("heartrate"), "v": at("velocity_smooth"), "el": at("altitude"), "cad": foot_cadence(at("cadence"), sport_type)})
+    if not rows:
+        return None
+    if len(rows) > 400:
+        step = len(rows) / 400
+        rows = [rows[int(i * step)] for i in range(400)] + [rows[-1]]
+    return rows
 
 
 def sport_of(sport_type):

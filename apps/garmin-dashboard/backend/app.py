@@ -83,6 +83,56 @@ def body_battery_series(bb_data):
     return out
 
 
+def downsample(rows, limit=400):
+    """Keep at most `limit` evenly spaced rows (always the last one)."""
+    if len(rows) <= limit:
+        return rows
+    step = len(rows) / limit
+    out = [rows[int(i * step)] for i in range(limit)]
+    out[-1] = rows[-1]
+    return out
+
+
+def garmin_streams(details):
+    """Time series from get_activity_details(): metricDescriptors name the columns of activityDetailMetrics."""
+    if not isinstance(details, dict):
+        return None
+    idx = {}
+    for d in details.get("metricDescriptors") or []:
+        if isinstance(d, dict) and d.get("key") is not None:
+            idx[d["key"]] = d.get("metricsIndex")
+    rows = [r.get("metrics") for r in details.get("activityDetailMetrics") or [] if isinstance(r, dict) and isinstance(r.get("metrics"), list)]
+    if not rows or "sumDuration" not in idx:
+        return None
+
+    def col(row, *keys, scale=1):
+        for k in keys:
+            i = idx.get(k)
+            if isinstance(i, int) and i < len(row) and isinstance(row[i], (int, float)):
+                return row[i] * scale
+        return None
+
+    out = []
+    for row in rows:
+        t = col(row, "sumDuration")
+        if t is None:
+            continue
+        cad = col(row, "directDoubleCadence")
+        if cad is None:
+            cad = col(row, "directRunCadence", scale=2)
+        if cad is None:
+            cad = col(row, "directBikeCadence")
+        out.append({
+            "t": round(t),
+            "d": col(row, "sumDistance"),
+            "hr": col(row, "directHeartRate"),
+            "v": col(row, "directSpeed"),
+            "el": col(row, "directElevation"),
+            "cad": cad,
+        })
+    return downsample(out) if out else None
+
+
 @app.route("/")
 def index():
     return jsonify({
@@ -381,6 +431,7 @@ def get_activity_route(activity_id):
             "splits": splits,
             "hrZones": hr_zones,
             "metrics": extra_metrics,
+            "streams": garmin_streams(details),
         })
 
     except Exception as e:

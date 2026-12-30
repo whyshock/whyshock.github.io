@@ -57,6 +57,67 @@ def gmt_string_to_iso(value):
     return text + "Z"
 
 
+def num(*values):
+    """First value that is a real number (0 counts; booleans and None do not)."""
+    for v in values:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return v
+    return None
+
+
+def pick(sources, *keys):
+    """First number found under any of `keys` in the dicts of `sources`, checked in order."""
+    for src in sources:
+        if isinstance(src, dict):
+            v = num(*(src.get(k) for k in keys))
+            if v is not None:
+                return v
+    return None
+
+
+def vo2_by_date(max_metrics):
+    """{date: VO2 max} from /metrics-service/metrics/maxmet/daily rows (running VO2 max under 'generic')."""
+    out = {}
+    rows = max_metrics if isinstance(max_metrics, list) else [max_metrics]
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        gen = r.get("generic") if isinstance(r.get("generic"), dict) else {}
+        day = gen.get("calendarDate") or r.get("calendarDate")
+        v = num(gen.get("vo2MaxValue"), gen.get("vo2MaxPreciseValue"))
+        if isinstance(day, str) and v:
+            out[day[:10]] = round(v)
+    return out
+
+
+def activity_metrics(activity):
+    """Extra metrics for one activity. get_activity() nests them in summaryDTO; list items keep them at the top level."""
+    if not isinstance(activity, dict):
+        return {}
+    src = [activity.get("summaryDTO"), activity]
+    return {
+        "maxSpeed": pick(src, "maxSpeed"),
+        "avgSpeed": pick(src, "averageSpeed"),
+        "movingDuration": pick(src, "movingDuration"),
+        "elapsedDuration": pick(src, "elapsedDuration", "duration"),
+        "avgCadence": pick(src, "averageRunCadence", "averageRunningCadenceInStepsPerMinute", "averageBikeCadence", "averageBikingCadenceInRevPerMinute"),
+        "maxCadence": pick(src, "maxRunCadence", "maxRunningCadenceInStepsPerMinute", "maxBikeCadence", "maxBikingCadenceInRevPerMinute"),
+        "aerobicTE": pick(src, "trainingEffect", "aerobicTrainingEffect"),
+        "anaerobicTE": pick(src, "anaerobicTrainingEffect"),
+        "trainingLoad": pick(src, "activityTrainingLoad"),
+        "elevationGain": pick(src, "elevationGain"),
+        "elevationLoss": pick(src, "elevationLoss"),
+        "minElevation": pick(src, "minElevation"),
+        "maxElevation": pick(src, "maxElevation"),
+        "avgPower": pick(src, "averagePower", "avgPower"),
+        "maxPower": pick(src, "maxPower"),
+        "normPower": pick(src, "normalizedPower", "normPower"),
+        "strideLength": pick(src, "strideLength", "avgStrideLength"),
+        "avgTempC": pick(src, "averageTemperature"),
+        "vo2MaxValue": pick(src, "vO2MaxValue", "vo2MaxValue"),
+    }
+
+
 def body_battery_series(bb_data):
     """Readings from get_body_battery(): each day has bodyBatteryValuesArray rows of [timestamp_ms, ..., level].
     The level column is found through the descriptor list when Garmin sends one."""
@@ -185,9 +246,13 @@ def sync():
                     "steps": stats.get("totalSteps", 0) or 0,
                     "restingHeartRate": stats.get("restingHeartRate"),
                     "stressLevel": stats.get("averageStressLevel"),
-                    "bodyBattery": stats.get("bodyBatteryMostRecentValue") or stats.get("bodyBatteryHighestValue") or stats.get("bodyBatteryChargedValue"),
-                    "respirationRate": stats.get("averageRespirationValue"),
-                    "vo2Max": stats.get("vo2MaxValue"),
+                    # Most recent reading: the current level today, the end-of-day level for past days.
+                    "bodyBattery": num(stats.get("bodyBatteryMostRecentValue"), stats.get("bodyBatteryHighestValue")),
+                    # The day's peak (usually the wake-up charge) and low.
+                    "bodyBatteryHigh": num(stats.get("bodyBatteryHighestValue")),
+                    "bodyBatteryLow": num(stats.get("bodyBatteryLowestValue")),
+                    "respirationRate": num(stats.get("averageRespirationValue")),
+                    "vo2Max": num(stats.get("vo2MaxValue")),
                     "calories": stats.get("totalKilocalories") or stats.get("activeKilocalories"),
                     "intensity": stats.get("intensityMinutesGoal"),
                 }
@@ -209,6 +274,10 @@ def sync():
                                 "deep": deep, "light": light,
                                 "rem": rem, "awake": awake,
                             }
+                        # Overnight average breathing rate; the daily stats do not carry one.
+                        resp = num(dto.get("averageRespirationValue"))
+                        if resp:
+                            summary["respirationRate"] = resp
                 except Exception:
                     pass
 
@@ -242,9 +311,18 @@ def sync():
                         if ts:
                             stress_timeline.append({"time": iso_utc(ts), "value": entry[1]})
 
-            # Body battery timeline
-            bb_data = client.get_body_battery(latest_date)
-            bb_timeline = body_battery_series(bb_data)
+            # Body battery timeline. The daily stress payload carries readings every few minutes;
+            # the body battery report has only a handful of event points, so it is the fallback.
+            bb_timeline = body_battery_series([stress_data] if isinstance(stress_data, dict) else [])
+            bb_data = None
+            if len(bb_timeline) < 12:
+                try:
+                    bb_data = client.get_body_battery(latest_date)
+                    report = body_battery_series(bb_data)
+                    if len(report) > len(bb_timeline):
+                        bb_timeline = report
+                except Exception:
+                    pass
             if not bb_timeline and isinstance(bb_data, list):
                 # Older payloads without a values array: one point per day at its GMT start.
                 for entry in bb_data:
@@ -263,11 +341,25 @@ def sync():
         except Exception:
             pass
 
+        # VO2 max for the whole window in one call (daily stats do not include it).
+        vo2 = {}
+        if daily_summaries:
+            try:
+                start = (today - timedelta(days=days - 1)).isoformat()
+                vo2 = vo2_by_date(client.connectapi(f"/metrics-service/metrics/maxmet/daily/{start}/{today.isoformat()}"))
+            except Exception:
+                vo2 = {}
+
         # Fetch activities
         activities = []
         try:
             raw = client.get_activities(0, 30)
             for act in raw:
+                # Runs carry the VO2 max estimate Garmin made from them; use it for days the range call missed.
+                act_vo2 = num(act.get("vO2MaxValue"))
+                act_day = str(act.get("startTimeLocal") or "")[:10]
+                if act_vo2 and act_day and act_day not in vo2:
+                    vo2[act_day] = round(act_vo2)
                 type_key = (act.get("activityType") or {}).get("typeKey", "")
                 activity_type = map_type(type_key)
                 activities.append({
@@ -286,6 +378,10 @@ def sync():
                 })
         except Exception:
             pass
+
+        for s in daily_summaries:
+            if s.get("vo2Max") is None and s["date"] in vo2:
+                s["vo2Max"] = vo2[s["date"]]
 
         # Profile
         display_name = None
@@ -401,28 +497,8 @@ def get_activity_route(activity_id):
                                 "elevation": point.get("altitude"),
                             })
 
-        # Extract extra metrics from activity summary
-        extra_metrics = {}
-        if activity_summary and isinstance(activity_summary, dict):
-            extra_metrics = {
-                "maxSpeed": activity_summary.get("maxSpeed"),
-                "avgSpeed": activity_summary.get("averageSpeed"),
-                "movingDuration": activity_summary.get("movingDuration"),
-                "elapsedDuration": activity_summary.get("elapsedDuration") or activity_summary.get("duration"),
-                "avgCadence": activity_summary.get("averageRunningCadenceInStepsPerMinute") or activity_summary.get("averageBikingCadenceInRevPerMinute"),
-                "maxCadence": activity_summary.get("maxRunningCadenceInStepsPerMinute") or activity_summary.get("maxBikingCadenceInRevPerMinute"),
-                "aerobicTE": activity_summary.get("aerobicTrainingEffect"),
-                "anaerobicTE": activity_summary.get("anaerobicTrainingEffect"),
-                "elevationGain": activity_summary.get("elevationGain"),
-                "elevationLoss": activity_summary.get("elevationLoss"),
-                "minElevation": activity_summary.get("minElevation"),
-                "maxElevation": activity_summary.get("maxElevation"),
-                "avgPower": activity_summary.get("avgPower"),
-                "maxPower": activity_summary.get("maxPower"),
-                "normPower": activity_summary.get("normPower"),
-                "strideLength": activity_summary.get("avgStrideLength"),
-                "vo2MaxValue": activity_summary.get("vO2MaxValue"),
-            }
+        # Extra metrics (training effect, cadence, power…) from the activity summary
+        extra_metrics = activity_metrics(activity_summary)
 
         return jsonify({
             "activityId": activity_id,

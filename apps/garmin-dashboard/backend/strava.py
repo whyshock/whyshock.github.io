@@ -253,7 +253,7 @@ def create_blueprint(allowed_origins):
             streams = api_get(
                 f"/activities/{activity_id}/streams",
                 access,
-                {"keys": "time,distance,heartrate,altitude,cadence,velocity_smooth", "key_by_type": "true", "resolution": "medium"},
+                {"keys": "time,distance,heartrate,altitude,cadence,velocity_smooth,latlng", "key_by_type": "true", "resolution": "medium"},
             )
         except (PermissionError, OverflowError, requests.RequestException) as e:
             return fail(e)
@@ -284,6 +284,7 @@ def create_blueprint(allowed_origins):
             "splits": laps_out,
             "kmSplits": km,
             "streams": strava_streams(streams, act.get("sport_type") or act.get("type") or ""),
+            "gpsRoute": strava_route(streams),
             "metrics": {
                 "calories": act.get("calories"),
                 "movingDuration": act.get("moving_time"),
@@ -344,6 +345,25 @@ def strava_streams(raw, sport_type):
         step = len(rows) / 400
         rows = [rows[int(i * step)] for i in range(400)] + [rows[-1]]
     return rows
+
+
+def strava_route(raw, limit=1000):
+    """The latlng stream as [{lat, lon, elevation}], at most `limit` points. Empty for indoor activities."""
+    if not isinstance(raw, dict):
+        return []
+    latlng = (raw.get("latlng") or {}).get("data") if isinstance(raw.get("latlng"), dict) else None
+    alt = (raw.get("altitude") or {}).get("data") if isinstance(raw.get("altitude"), dict) else None
+    if not isinstance(latlng, list):
+        return []
+    out = []
+    for i, p in enumerate(latlng):
+        if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, (int, float)) for x in p):
+            el = alt[i] if isinstance(alt, list) and i < len(alt) and isinstance(alt[i], (int, float)) else None
+            out.append({"lat": p[0], "lon": p[1], "elevation": el})
+    if len(out) > limit:
+        step = len(out) / limit
+        out = [out[int(i * step)] for i in range(limit)] + [out[-1]]
+    return out
 
 
 def sport_of(sport_type):

@@ -34,6 +34,11 @@ TIMEOUT = 20
 MAX_PAGES = 5  # 5 × 200 activities per sync, well inside Strava's read limits
 
 STATE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+GEAR_RE = re.compile(r"^[bg]\d{1,15}$")  # Strava gear ids: g… shoes, b… bikes
+MAX_GEAR = 20
+
+# Strava workout_type: runs 0 default, 1 race, 2 long run, 3 workout; rides 10 default, 11 race, 12 workout.
+WORKOUT_TYPES = {1: "race", 2: "long", 3: "workout", 11: "race", 12: "workout"}
 
 SPORTS = {
     "running": {"Run", "TrailRun", "VirtualRun"},
@@ -210,6 +215,32 @@ def create_blueprint(allowed_origins):
             "refresh_token": tok.get("refresh_token", token),
             "data": {"activities": [map_activity(a) for a in raw if isinstance(a, dict)], "complete": len(raw) < 200 * MAX_PAGES},
         })
+
+    @bp.route("/api/strava/gear", methods=["POST"])
+    def gear():
+        """Name and total distance of the athlete's shoes and bikes, by gear id (one Strava call per id)."""
+        body, token = body_token()
+        if not token:
+            return jsonify({"error": "bad_request", "message": "Missing Strava token."}), 400
+        if not configured():
+            return jsonify({"error": "strava_not_configured", "message": "Strava is not set up on the server."}), 503
+        ids = body.get("ids")
+        ids = [i for i in ids if isinstance(i, str) and GEAR_RE.match(i)] if isinstance(ids, list) else []
+        ids = list(dict.fromkeys(ids))[:MAX_GEAR]
+        try:
+            tok = refresh(token)
+            access = tok["access_token"]
+            out = []
+            for gid in ids:
+                try:
+                    g = api_get(f"/gear/{gid}", access)
+                except requests.RequestException:
+                    continue  # one missing or deleted item should not hide the rest
+                if isinstance(g, dict):
+                    out.append(map_gear(gid, g))
+        except (PermissionError, OverflowError, requests.RequestException) as e:
+            return fail(e)
+        return jsonify({"refresh_token": tok.get("refresh_token", token), "gear": out})
 
     @bp.route("/api/strava/activity/<int:activity_id>/laps", methods=["POST"])
     def laps(activity_id):
@@ -396,4 +427,31 @@ def map_activity(a):
         "elevationGain": a.get("total_elevation_gain"),
         "hasGPS": bool((a.get("map") or {}).get("summary_polyline")),
         "source": "strava",
+        "sportType": sport_type or None,
+        "workoutType": WORKOUT_TYPES.get(a.get("workout_type")),
+        "indoor": bool(a.get("trainer")),
+        "commute": bool(a.get("commute")),
+        "elapsedTime": a.get("elapsed_time"),
+        "maxSpeed": a.get("max_speed"),
+        "avgCadence": foot_cadence(a.get("average_cadence"), sport_type),
+        "avgPower": a.get("average_watts"),
+        "weightedPower": a.get("weighted_average_watts"),
+        "powerMeasured": bool(a.get("device_watts")),
+        "kilojoules": a.get("kilojoules"),
+        "relativeEffort": a.get("suffer_score"),
+        "prCount": a.get("pr_count"),
+        "achievementCount": a.get("achievement_count"),
+        "gearId": a.get("gear_id") if isinstance(a.get("gear_id"), str) and GEAR_RE.match(a.get("gear_id")) else None,
+    }
+
+
+def map_gear(gid, g):
+    name = g.get("name") or g.get("nickname") or " ".join(x for x in (g.get("brand_name"), g.get("model_name")) if x) or gid
+    return {
+        "id": gid,
+        "kind": "shoe" if gid.startswith("g") else "bike",
+        "name": str(name)[:80],
+        "distance": g.get("distance") if isinstance(g.get("distance"), (int, float)) else None,
+        "retired": bool(g.get("retired")),
+        "primary": bool(g.get("primary")),
     }

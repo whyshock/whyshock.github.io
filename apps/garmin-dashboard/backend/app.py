@@ -378,6 +378,13 @@ def sync():
                     "maxHR": act.get("maxHR"),
                     "elevationGain": act.get("elevationGain"),
                     "hasGPS": act.get("hasPolyline", False),
+                    "elapsedTime": pick([act], "elapsedDuration"),
+                    "maxSpeed": pick([act], "maxSpeed"),
+                    "avgCadence": pick([act], "averageRunningCadenceInStepsPerMinute", "averageBikingCadenceInRevPerMinute"),
+                    "avgPower": pick([act], "avgPower"),
+                    "weightedPower": pick([act], "normPower"),
+                    "workoutType": "race" if ((act.get("eventType") or {}).get("typeKey") == "race") else None,
+                    "prCount": 1 if act.get("pr") is True else None,
                 })
         except Exception:
             pass

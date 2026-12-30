@@ -57,6 +57,9 @@ def gmt_string_to_iso(value):
     return text + "Z"
 
 
+VO2_LOOKBACK_DAYS = 90
+
+
 def num(*values):
     """First value that is a real number (0 counts; booleans and None do not)."""
     for v in values:
@@ -341,14 +344,14 @@ def sync():
         except Exception:
             pass
 
-        # VO2 max for the whole window in one call (daily stats do not include it).
+        # VO2 max history in one call (daily stats do not include it). Garmin only records a value on days
+        # with a qualifying run, so look back 90 days even when the sync window is a single day.
         vo2 = {}
-        if daily_summaries:
-            try:
-                start = (today - timedelta(days=days - 1)).isoformat()
-                vo2 = vo2_by_date(client.connectapi(f"/metrics-service/metrics/maxmet/daily/{start}/{today.isoformat()}"))
-            except Exception:
-                vo2 = {}
+        try:
+            start = (today - timedelta(days=max(days, VO2_LOOKBACK_DAYS) - 1)).isoformat()
+            vo2 = vo2_by_date(client.connectapi(f"/metrics-service/metrics/maxmet/daily/{start}/{today.isoformat()}"))
+        except Exception:
+            vo2 = {}
 
         # Fetch activities
         activities = []
@@ -394,6 +397,7 @@ def sync():
             "success": True,
             "data": {
                 "dailySummaries": daily_summaries,
+                "vo2MaxHistory": [{"date": d, "value": v} for d, v in sorted(vo2.items())],
                 "dailyDetails": daily_details,
                 "activities": activities,
                 "displayName": display_name or "Garmin User",
